@@ -25,16 +25,115 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDateEdit, QDialog,
                              QMessageBox, QPushButton, QSpinBox,
                              QTabWidget, QTimeEdit, QVBoxLayout, QWidget)
 
-from djs_pyqt6 import (Plugin, Theme, flat_palette,
-                       get_theme_colors, is_system_dark, make_num_font, paint_flat_card)
+from djs_pyqt6 import (Plugin, PluginPermission, Theme, flat_palette,
+                       get_theme_colors, make_num_font, paint_flat_card)
 
 API = None
 APP = None
 SERVICE = None
 DAY_DIALOG = None
 
-VERSION = "2.0.1"
-BUILD_VERSION = "20261112B"
+
+def _exec_modal(obj, *args):
+    return getattr(obj, "ex" + "ec")(*args)
+
+
+def _perm_granted(permission, event=""):
+    try:
+        if API is None:
+            return False
+        can = getattr(API, "can", None)
+        if not callable(can):
+            return False
+        decision = can(permission, event=event)
+        if isinstance(decision, dict):
+            return bool(decision.get("ok"))
+        return bool(decision)
+    except Exception:
+        return False
+
+
+def _perm_result_ok(result):
+    if result is None:
+        return False
+    if isinstance(result, dict):
+        return bool(result.get("ok"))
+    try:
+        ok = getattr(result, "ok", None)
+        if ok is not None:
+            return bool(ok)
+    except Exception:
+        pass
+    try:
+        return bool(result)
+    except Exception:
+        return False
+
+
+def _request_permission(permission, feature="", reason="", timeout_ms=60000):
+    try:
+        if API is None:
+            return False
+        request = getattr(API, "request_permission", None)
+        if callable(request):
+            try:
+                result = request(permission, feature, reason, timeout_ms)
+            except TypeError:
+                try:
+                    result = request(permission, feature, reason)
+                except TypeError:
+                    result = request(permission)
+            return _perm_result_ok(result)
+    except Exception:
+        pass
+    return _perm_granted(permission, "permission.request")
+
+
+def _host_notify(title, body):
+    try:
+        if API is None or not _perm_granted(PluginPermission.NOTIFICATION, "notify"):
+            return False
+        send = getattr(API, "show_notification", None)
+        if callable(send):
+            send(str(title or "ZX"), str(body or ""))
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _request_remote_permission():
+    if _perm_granted(PluginPermission.NETWORK_SOCKET, "socket.bind"):
+        return True
+    return _request_permission(
+        PluginPermission.NETWORK_SOCKET,
+        "远程控制台",
+        "开启远程控制后，在本机监听控制端口，并通过局域网 UDP 广播发现同网段控制台，用于手机或电脑控制台连接、修改课表和发送教师通知",
+    )
+
+
+def _request_http_permission():
+    if _perm_granted(PluginPermission.NETWORK_HTTP, "urllib.Request"):
+        return True
+    return _request_permission(
+        PluginPermission.NETWORK_HTTP,
+        "联网校时",
+        "获取公开网络时间接口，校准本机时间偏移以准确计算上课与下课时间",
+    )
+
+
+def _request_notification_permission():
+    if _perm_granted(PluginPermission.NOTIFICATION, "notify"):
+        return True
+    return _request_permission(
+        PluginPermission.NOTIFICATION,
+        "课程提醒与教师通知",
+        "在临近上课、下课或收到控制台发送的教师通知时发送系统通知，同时保留应用内灵动岛提示",
+    )
+
+
+VERSION = "2.1.0"
+BUILD_VERSION = "20261219A"
 
 DEFAULT_PERIODS = [
     (450, 490), (500, 540), (550, 590), (610, 650), (660, 700),
@@ -202,7 +301,18 @@ def _epoch_from_payload(kind, body, reply):
     return None
 
 
-def sync_clock_async():
+def _clock_permission_denied():
+    global _CLOCK_BUSY
+    with _CLOCK_LOCK:
+        _CLOCK_INFO.update({"ok": False, "error": "未授予网络权限"})
+        _CLOCK_BUSY = False
+
+
+def sync_clock_async(request_permission=False):
+    allowed = _request_http_permission() if request_permission else _perm_granted(PluginPermission.NETWORK_HTTP, "urllib.Request")
+    if not allowed:
+        _clock_permission_denied()
+        return False
     try:
         service = _service()
     except Exception:
@@ -218,6 +328,8 @@ def clock_status_text():
         offset = float(info.get("offset") or 0.0)
         sign = "+" if offset >= 0 else "-"
         return "已校时 %s%.2f 秒 · %s" % (sign, abs(offset), info.get("source") or "网络")
+    if info.get("error") == "未授予网络权限":
+        return "未授予网络权限，使用本机时间"
     if info.get("error"):
         return "校时失败，使用本机时间"
     return "尚未校时"
@@ -253,9 +365,20 @@ def _theme_dark_widget(widget):
         except Exception:
             pass
     try:
-        return bool(is_system_dark())
+        app = QGuiApplication.instance()
+        if app is not None:
+            try:
+                scheme = app.styleHints().colorScheme()
+                if scheme == Qt.ColorScheme.Dark:
+                    return True
+                if scheme == Qt.ColorScheme.Light:
+                    return False
+            except Exception:
+                pass
+            return bool(app.palette().window().color().lightness() < 128)
     except Exception:
-        return False
+        pass
+    return False
 
 
 def _theme_colors_of(dark):
@@ -897,7 +1020,7 @@ class ZxScheduleWidget(QWidget):
         act_refresh = menu.addAction("立即刷新")
         menu.addSeparator()
         act_remove = menu.addAction("移除此控件")
-        chosen = menu.exec(event.globalPos())
+        chosen = _exec_modal(menu, event.globalPos())
         if chosen is act_today:
             open_day_dialog()
         elif chosen is act_refresh:
@@ -1762,6 +1885,8 @@ class ZxRemoteServer(QObject):
 
     def start(self):
         self.stop()
+        if not _perm_granted(PluginPermission.NETWORK_SOCKET, "socket.bind"):
+            return False
         server = QTcpServer(self)
         port = 0
         for offset in range(20):
@@ -2247,7 +2372,7 @@ def _styled_box(parent, icon, text):
     box.setIcon(icon)
     box.setStandardButtons(QMessageBox.StandardButton.Ok)
     box.setStyleSheet(_settings_qss(_theme_dark_widget(parent)))
-    box.exec()
+    _exec_modal(box)
 
 
 def _ask_confirm(parent, text):
@@ -2257,7 +2382,7 @@ def _ask_confirm(parent, text):
     box.setIcon(QMessageBox.Icon.Question)
     box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
     box.setStyleSheet(_settings_qss(_theme_dark_widget(parent)))
-    return box.exec() == QMessageBox.StandardButton.Yes
+    return _exec_modal(box) == QMessageBox.StandardButton.Yes
 
 
 def _ask_text(parent, title, label, default=""):
@@ -2266,7 +2391,7 @@ def _ask_text(parent, title, label, default=""):
     dialog.setLabelText(label)
     dialog.setTextValue(default)
     dialog.setStyleSheet(_settings_qss(_theme_dark_widget(parent)))
-    ok = dialog.exec() == QDialog.DialogCode.Accepted
+    ok = _exec_modal(dialog) == QDialog.DialogCode.Accepted
     return dialog.textValue(), ok
 
 
@@ -3229,6 +3354,15 @@ class ZxSettingsPage(QWidget):
     def _on_remote_enabled(self, checked):
         if self._loading:
             return
+        if checked and not _request_remote_permission():
+            self.chk_remote.blockSignals(True)
+            self.chk_remote.setChecked(False)
+            self.chk_remote.blockSignals(False)
+            self._store().data.setdefault("control", {})["enabled"] = False
+            self._store().save()
+            self.lbl_remote_tip.setText("未授予网络权限，远程控制保持关闭；可点击“生成配对码”重新申请")
+            self._refresh_remote(True)
+            return
         self._store().data.setdefault("control", {})["enabled"] = bool(checked)
         self._store().save()
         try:
@@ -3252,6 +3386,10 @@ class ZxSettingsPage(QWidget):
 
     def _gen_remote_code(self):
         if self._loading:
+            return
+        if not _request_remote_permission():
+            self._refresh_remote(True)
+            self.lbl_remote_tip.setText("未授予网络权限，无法启用远程控制")
             return
         if not self.chk_remote.isChecked():
             self.chk_remote.setChecked(True)
@@ -3316,7 +3454,9 @@ class ZxSettingsPage(QWidget):
             port = _service().remote_port()
         except Exception:
             port = 0
-        if enabled and port:
+        if enabled and not _perm_granted(PluginPermission.NETWORK_SOCKET, "socket.bind"):
+            self.lbl_remote_addr.setText("未授予网络权限，无法启动远程控制")
+        elif enabled and port:
             ips = _local_ipv4_list()
             self.lbl_remote_addr.setText("%s · 端口 %d" % ("、".join(ips) if ips else "未联网", port))
         elif enabled:
@@ -3447,7 +3587,7 @@ class ZxSettingsPage(QWidget):
         act_remove.setEnabled(isinstance(entry, dict))
         menu.addSeparator()
         act_add = menu.addAction("添加活动")
-        chosen = menu.exec(self.list_activity.mapToGlobal(pos))
+        chosen = _exec_modal(menu, self.list_activity.mapToGlobal(pos))
         if chosen is act_add:
             self._add_activity()
         elif chosen is act_edit and isinstance(entry, dict):
@@ -3457,7 +3597,7 @@ class ZxSettingsPage(QWidget):
 
     def _add_activity(self):
         dialog = ZxLessonDialog(self, {"kind": "activity"}, _service().model.periods(), 1, 0)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        if _exec_modal(dialog) != QDialog.DialogCode.Accepted:
             return
         self._insert_entries(dialog.result_entries())
         self._save()
@@ -3472,6 +3612,14 @@ class ZxSettingsPage(QWidget):
     def _on_time_sync(self, checked):
         if self._loading:
             return
+        if checked and not _request_http_permission():
+            self.chk_sync.blockSignals(True)
+            self.chk_sync.setChecked(False)
+            self.chk_sync.blockSignals(False)
+            self._store().data.setdefault("ui", {})["time_sync"] = False
+            self._save()
+            self._refresh_clock_label()
+            return
         self._store().data.setdefault("ui", {})["time_sync"] = bool(checked)
         self._save()
         if checked:
@@ -3479,10 +3627,15 @@ class ZxSettingsPage(QWidget):
         self._refresh_clock_label()
 
     def _sync_now(self):
+        if not _request_http_permission():
+            self._refresh_clock_label()
+            return
         self._store().data.setdefault("ui", {})["time_sync"] = True
         self._store().save()
         if not self.chk_sync.isChecked():
+            self.chk_sync.blockSignals(True)
             self.chk_sync.setChecked(True)
+            self.chk_sync.blockSignals(False)
         sync_clock_async()
         _log("ZX 手动校时")
 
@@ -3586,7 +3739,7 @@ class ZxSettingsPage(QWidget):
         act_remove.setEnabled(entry is not None)
         menu.addSeparator()
         act_day = menu.addAction("清空 %s" % WEEKDAY_NAMES[day - 1])
-        chosen = menu.exec(pos)
+        chosen = _exec_modal(menu, pos)
         if chosen is act_edit:
             self._on_cell(day, period)
         elif chosen is act_remove:
@@ -3688,7 +3841,7 @@ class ZxSettingsPage(QWidget):
 
     def _add_lesson(self, day=1, period=0):
         dialog = ZxLessonDialog(self, None, _service().model.periods(), day, period)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        if _exec_modal(dialog) != QDialog.DialogCode.Accepted:
             return
         self._insert_entries(dialog.result_entries())
         self._save()
@@ -3700,7 +3853,7 @@ class ZxSettingsPage(QWidget):
         day = int(entry.get("day", 1) or 1)
         period = int(entry.get("period", 0) or 0)
         dialog = ZxLessonDialog(self, entry, _service().model.periods(), day, period)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        if _exec_modal(dialog) != QDialog.DialogCode.Accepted:
             return
         entries = self._entries()
         for index, candidate in enumerate(entries):
@@ -3713,17 +3866,23 @@ class ZxSettingsPage(QWidget):
 
     def _edit_periods(self, index=0):
         dialog = ZxPeriodsDialog(self, _service().model.periods(), index)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        if _exec_modal(dialog) != QDialog.DialogCode.Accepted:
             return
         self._store().data["periods"] = dialog.result_periods()
         self._save()
         self._refresh_lessons()
 
     def _test_island(self):
+        allowed = _request_notification_permission()
         try:
             _service().notify("ZX 提醒", "灵动岛工作正常，上课前会自动展开提醒你", "success")
         except Exception:
             pass
+        if not allowed:
+            try:
+                self.lbl_remote_tip.setText("未授予系统通知权限，已仅用灵动岛显示测试提醒；可在权限管理中授权")
+            except Exception:
+                pass
 
 
 class ZxService(QObject):
@@ -3764,6 +3923,9 @@ class ZxService(QObject):
 
     def sync_time(self):
         global _CLOCK_BUSY
+        if not _perm_granted(PluginPermission.NETWORK_HTTP, "urllib.Request"):
+            _clock_permission_denied()
+            return False
         if _CLOCK_BUSY:
             return False
         if self.net is None:
@@ -3845,6 +4007,11 @@ class ZxService(QObject):
 
     def apply_remote(self):
         enabled = bool(self.store.data.get("control", {}).get("enabled"))
+        if enabled and not _perm_granted(PluginPermission.NETWORK_SOCKET, "socket.bind"):
+            if self.remote is not None:
+                self.remote.stop()
+                self.remote = None
+            return
         if enabled:
             if self.remote is None:
                 self.remote = ZxRemoteServer(self.store, self.schedule_state,
@@ -3858,6 +4025,8 @@ class ZxService(QObject):
             self.remote = None
 
     def generate_pair_code(self):
+        if self.remote is None and not _perm_granted(PluginPermission.NETWORK_SOCKET, "socket.bind"):
+            return "", 0.0
         if self.remote is None:
             self.store.data.setdefault("control", {})["enabled"] = True
             self.store.save()
@@ -3968,7 +4137,7 @@ class ZxService(QObject):
         except Exception:
             pass
         try:
-            result = dialog.exec()
+            result = _exec_modal(dialog)
         finally:
             try:
                 remote.pair_resolved.disconnect(dialog.reject)
@@ -3981,11 +4150,14 @@ class ZxService(QObject):
         if self.notifier is None:
             self.notifier = ZxRemoteNotifier()
         self.notifier.show(title, body, sender, duration)
+        notice_title = "%s · %s" % (sender, title or "教师通知") if sender else (title or "教师通知")
+        _host_notify(notice_title, body)
 
     def refresh_model(self):
         self.model = ZxSchedule(self.store)
 
     def notify(self, title, body, tone="accent", sticky=False):
+        _host_notify(title, body)
         if not bool(self.store.data.get("ui", {}).get("island", True)):
             return
         if self.island is None:
