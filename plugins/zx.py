@@ -132,8 +132,8 @@ def _request_notification_permission():
     )
 
 
-VERSION = "2.1.0"
-BUILD_VERSION = "20261219A"
+VERSION = "2.1.1"
+BUILD_VERSION = "20270101A"
 
 DEFAULT_PERIODS = [
     (450, 490), (500, 540), (550, 590), (610, 650), (660, 700),
@@ -784,6 +784,7 @@ class ZxScheduleWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.theme_mode = "system"
+        self._preview_mode = False
         self.setMinimumSize(220, 132)
         self.setMouseTracking(True)
         self._rs_edge = None
@@ -835,17 +836,30 @@ class ZxScheduleWidget(QWidget):
     def sizeHint(self):
         return QSize(300, 168)
 
+    def set_preview_mode(self, enabled):
+        self._preview_mode = bool(enabled)
+        if self._preview_mode:
+            self._appear = 1.0
+            self._appear_anim.stop()
+            self._hover = 0.0
+            self._hover_anim.stop()
+            self.update()
+
     def showEvent(self, event):
         super().showEvent(event)
         self._timer.start()
         self._frame.start()
         self._apply_window_mask()
         QTimer.singleShot(0, self._apply_window_mask)
-        self._appear = 0.0
-        self._appear_anim.stop()
-        self._appear_anim.setStartValue(0.0)
-        self._appear_anim.setEndValue(1.0)
-        self._appear_anim.start()
+        if self._preview_mode:
+            self._appear = 1.0
+            self._appear_anim.stop()
+        else:
+            self._appear = 0.0
+            self._appear_anim.stop()
+            self._appear_anim.setStartValue(0.0)
+            self._appear_anim.setEndValue(1.0)
+            self._appear_anim.start()
         self.update()
 
     def hideEvent(self, event):
@@ -1169,7 +1183,7 @@ class ZxScheduleWidget(QWidget):
                str((anchor or {}).get("name") or ""))
         if key != self._key:
             self._key = key
-            if self.isVisible() and self._appear >= 1.0:
+            if not self._preview_mode and self.isVisible() and self._appear >= 1.0:
                 self._appear = 0.0
                 self._appear_anim.stop()
                 self._appear_anim.setStartValue(0.0)
@@ -3110,6 +3124,7 @@ class ZxSettingsPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("zxRoot")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setMinimumSize(900, 640)
         self.theme_mode = "system"
         self._dark = None

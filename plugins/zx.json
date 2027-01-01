@@ -1,7 +1,7 @@
 {
   "name": "ZX",
-  "version": "2.1.0",
-  "build_version": "20261219A",
+  "version": "2.1.1",
+  "build_version": "20270101A",
   "author": "苗睿轩",
   "description": "高中课程表悬浮窗、活动与上课下课灵动岛提醒、联网校时与远程控制台",
   "api_version": 5,
